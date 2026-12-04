@@ -5,6 +5,7 @@
 #include <memory.h>
 
 #include <stdio.h>
+#include <assert.h>
 
 
 DWORD FileAlignment = 0x200;
@@ -31,6 +32,28 @@ dyn_buffer code_section = NEW_DYN;
 dyn_buffer* code_section_ptr = &code_section;
 
 
+import_table* gimport_table = NULL;
+size_t gimport_table_size = 0;
+size_t gimport_table_cap = 0;
+
+
+void add_import_table_entry(char* name, size_t loc, int offset){
+    if(gimport_table == NULL){
+        gimport_table_cap = 8;
+        gimport_table = malloc(sizeof(import_table) * gimport_table_cap);
+        gimport_table_size = 0;
+    }
+
+    if(gimport_table_size >= gimport_table_cap){
+        gimport_table_cap *= 2;
+        gimport_table = realloc(gimport_table, sizeof(import_table) * gimport_table_cap);
+    }
+
+    import_table* import = &gimport_table[gimport_table_size++];
+    import->loc = loc;
+    import->offset = offset;
+    import->name = strdup(name);
+}
 
 
 void* dyn_get(dyn_buffer* buf, size_t idx){
@@ -148,12 +171,86 @@ typedef struct{
     char* name;
     dll_func_name* functions;
     size_t functions_size;
+    size_t functions_cap;
 } dll_import_table_entry;
 
 typedef struct{
     dll_import_table_entry* entries;
     size_t entries_size;
 } dll_import_table;
+
+size_t make_rva(dyn_buffer* outbuf, size_t section_header_ptr, size_t file_offset){
+    IMAGE_SECTION_HEADER* section_header = dyn_get(outbuf, section_header_ptr);
+    return file_offset - section_header->PointerToRawData + section_header->VirtualAddress;
+}
+
+size_t rva_to_real(dyn_buffer* outbuf, size_t section_header_ptr, size_t rva){
+    IMAGE_SECTION_HEADER* section_header = dyn_get(outbuf, section_header_ptr);
+    return rva - section_header->VirtualAddress + section_header->PointerToRawData;
+}
+
+void dll_import_table_init(dll_import_table* table){
+    table->entries = malloc(1);
+    table->entries_size = 0;
+}
+
+void dll_import_entry_add(dll_import_table_entry* entry, char* func, WORD hint){
+
+    if(entry->functions_size >= entry->functions_cap){
+        entry->functions_cap *= 2;
+        entry->functions = realloc(entry->functions, sizeof(dll_func_name) * entry->functions_cap);
+    }
+
+    dll_func_name* funcname = &entry->functions[entry->functions_size++];
+    funcname->name = strdup(func);
+    funcname->hint = hint;
+}
+
+dll_import_table_entry* dll_import_table_get_or_add_dll(dll_import_table* table, char* dll){
+    dll_import_table_entry* entry = NULL;
+    for (size_t i = 0; i < table->entries_size; i++)
+    {
+        if(strcmp(table->entries[i].name, dll) == 0){
+            entry = &table->entries[i];
+        }
+    }
+    if(entry == NULL){
+        table->entries_size++;
+        table->entries = realloc(table->entries, sizeof(dll_import_table_entry) * table->entries_size);
+        entry = &table->entries[table->entries_size - 1];
+        
+        entry->functions_cap = 2;
+        entry->functions_size = 0;
+        entry->functions = malloc(sizeof(dll_func_name) * entry->functions_cap);
+        entry->name = strdup(dll);
+    }
+
+    return entry;
+}
+
+void dll_import_table_add(dll_import_table* table, char* dll, char* func, WORD hint){
+
+    dll_import_table_entry* entry = dll_import_table_get_or_add_dll(table, dll);
+
+    dll_import_entry_add(entry, func, hint);
+}
+
+void dll_import_table_delete(dll_import_table* table){
+    for (size_t i = 0; i < table->entries_size; i++)
+    {
+        for (size_t j = 0; j < table->entries[i].functions_size; j++)
+        {
+            free(table->entries[i].functions[j].name);
+        }
+
+        free(table->entries[i].name);
+        
+    }
+
+    free(table->entries);
+    
+}
+
 
 size_t write_dll_import_table(dyn_buffer* outbuf, dll_import_table* table, DWORD VirtualAddressBase){
     size_t idata_ptr =  dyn_alloc_space(outbuf, sizeof(IMAGE_IMPORT_DESCRIPTOR) * (table->entries_size + 1));
@@ -163,15 +260,15 @@ size_t write_dll_import_table(dyn_buffer* outbuf, dll_import_table* table, DWORD
 
         char* libname = table->entries[i].name;
         size_t libname_ptr = dyn_size(outbuf);
-        dyn_write(outbuf, libname, strlen(libname));
+        dyn_write(outbuf, libname, strlen(libname) + 1);
         
         size_t ilt_size = table->entries[i].functions_size;
         size_t ilt_ptr = dyn_alloc_space(outbuf, sizeof(uint64_t) * (ilt_size + 1));
-
-        size_t import_table = dyn_size(outbuf);
+        size_t iat_ptr = dyn_alloc_space(outbuf, sizeof(uint64_t) * (ilt_size + 1));
+        
         for (size_t j = 0; j < ilt_size; j++)
         {
-            
+            size_t import_table = dyn_size(outbuf);
             dll_func_name* name = &table->entries[i].functions[j];
             
             write_import_name(outbuf, name->name, name->hint);
@@ -179,12 +276,28 @@ size_t write_dll_import_table(dyn_buffer* outbuf, dll_import_table* table, DWORD
 
             uint64_t* ilt = dyn_get(outbuf,ilt_ptr);
             ilt[j] = VirtualAddressBase + (import_table - idata_ptr) & 0x7FFFFFFF;
+
         }
 
         //copy ilt to iat
-        size_t iat_ptr = dyn_alloc_space(outbuf, sizeof(uint64_t) * ilt_size);
+        
         memcpy(dyn_get(outbuf,iat_ptr), dyn_get(outbuf,ilt_ptr), sizeof(uint64_t) * ilt_size);
 
+        /*
+        uint64_t* iat = dyn_get(outbuf,iat_ptr);
+        for (size_t k = 0; k < gimport_table_size; k++)
+        {
+            for (size_t j = 0; j < ilt_size; j++)
+            { 
+                dll_func_name* name = &table->entries[i].functions[j];
+                if(strcmp(gimport_table[k].name, name->name) == 0){
+                    uint32_t* s = dyn_get(SEC_CODE, gimport_table[k].loc);
+                    *s = iat[k];
+                }
+            }
+
+        }
+        */
 
         IMAGE_IMPORT_DESCRIPTOR* idata_desc = dyn_get(outbuf,idata_ptr);
         idata_desc = &idata_desc[i];
@@ -194,11 +307,71 @@ size_t write_dll_import_table(dyn_buffer* outbuf, dll_import_table* table, DWORD
         idata_desc->TimeDateStamp = 0; // not bound
         idata_desc->ForwarderChain = 0;
         idata_desc->Name = VirtualAddressBase + (libname_ptr - idata_ptr);
+
+
+
         
     }
+
+
+    
     
     return idata_ptr;
     
+}
+
+void resolve_imports(dyn_buffer* outbuf, size_t code_section_header_ptr, size_t idata_section_header_ptr){
+    IMAGE_SECTION_HEADER* code_section_header = dyn_get(outbuf, code_section_header_ptr);
+    IMAGE_SECTION_HEADER* idata_section_header = dyn_get(outbuf, idata_section_header_ptr);
+
+    IMAGE_IMPORT_DESCRIPTOR* descriptor = dyn_get(outbuf, idata_section_header->PointerToRawData);
+
+    //size_t VirtualAddressBase = idata_section_header->VirtualAddress;
+
+    while(descriptor->Name != 0){
+
+        //VirtualAddressBase + (libname_ptr - idata_ptr);
+        //char* name = dyn_get(outbuf, rva_to_real(outbuf,idata_section_header_ptr, descriptor->Name));
+        char* name = dyn_get(outbuf, rva_to_real(outbuf, idata_section_header_ptr, descriptor->Name));
+
+        uint64_t* iat = dyn_get(outbuf, rva_to_real(outbuf, idata_section_header_ptr, descriptor->FirstThunk));
+
+                
+        puts(name);
+        size_t i = 0;
+        while(iat[i]){
+            
+            IMAGE_IMPORT_BY_NAME* func = dyn_get(outbuf, rva_to_real(outbuf,idata_section_header_ptr, iat[i]));
+            puts(func->Name);
+
+
+            for (size_t k = 0; k < gimport_table_size; k++)
+            {
+                if(gimport_table[k].name == NULL) continue;
+                if(strcmp(gimport_table[k].name,func->Name) == 0){
+                    int32_t text_rva = (int32_t)make_rva(outbuf, code_section_header_ptr, gimport_table[k].loc + gimport_table[k].offset + code_section_header->PointerToRawData);
+
+                    printf("rva: %zu %d\n",gimport_table[k].loc + gimport_table[k].offset + code_section_header->PointerToRawData, text_rva);
+
+                    int32_t func_rva = descriptor->FirstThunk + i * sizeof(uint64_t);
+
+                    int32_t offset = func_rva - text_rva;
+                    int32_t* target = dyn_get(outbuf, gimport_table[k].loc + code_section_header->PointerToRawData);
+                    target[0] = offset;
+
+                    free(gimport_table[k].name);
+                    gimport_table[k].name = NULL;
+                    gimport_table[k].loc = 0;
+                }
+            }
+            
+
+            i++;
+        }
+
+
+        descriptor++;
+    }
 }
 
 DWORD write_code_section(dyn_buffer* outbuf, size_t code_section_header_ptr, size_t nt_headers_ptr, DWORD VirtualAddressBase){
@@ -225,7 +398,10 @@ DWORD write_code_section(dyn_buffer* outbuf, size_t code_section_header_ptr, siz
     code_section_header->Characteristics = IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE;
 
     IMAGE_NT_HEADERS64* nt_headers = dyn_get(outbuf, nt_headers_ptr); //re-get incase of realloc
+    nt_headers->FileHeader.NumberOfSections += 1;
     nt_headers->OptionalHeader.SizeOfCode = dyn_size(SEC_CODE); //.text section
+    nt_headers->OptionalHeader.BaseOfCode = code_section_header->VirtualAddress;
+    nt_headers->OptionalHeader.AddressOfEntryPoint = code_section_header->VirtualAddress;
 
     return VirtualAddressBase + round_up_to(code_section_header->Misc.VirtualSize, SectionAlignment);
 }
@@ -246,6 +422,7 @@ DWORD write_bss_section(dyn_buffer* outbuf, size_t bss_section_header_ptr, size_
     bss_section_header->Characteristics = IMAGE_SCN_CNT_UNINITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE;
 
     IMAGE_NT_HEADERS64* nt_headers = dyn_get(outbuf, nt_headers_ptr); //re-get incase of realloc
+    nt_headers->FileHeader.NumberOfSections += 1;
     nt_headers->OptionalHeader.SizeOfUninitializedData = sizeInBytes; //TODOTODO //.bss section
 
     return VirtualAddressBase + round_up_to(bss_section_header->Misc.VirtualSize, SectionAlignment);
@@ -268,6 +445,7 @@ DWORD write_idata_section(dyn_buffer* outbuf, size_t idata_section_header_ptr, s
     idata_section_header->VirtualAddress = VirtualAddressBase; //TODOTODO
 
     IMAGE_NT_HEADERS64* nt_headers = dyn_get(outbuf, nt_headers_ptr); //re-get incase of realloc
+    nt_headers->FileHeader.NumberOfSections += 1;
     nt_headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress = idata_section_header->VirtualAddress; //TODOTODO
     nt_headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size = idata_section_header->Misc.VirtualSize;
     
@@ -278,26 +456,26 @@ DWORD write_idata_section(dyn_buffer* outbuf, size_t idata_section_header_ptr, s
 
     
     //pad to alignment
-    dyn_fill_to_location(&outbuf, 0, round_up_to(idata_section_header->PointerToRawData + idata_section_header->SizeOfRawData, FileAlignment));
+    dyn_fill_to_location(outbuf, 0, round_up_to(idata_section_header->PointerToRawData + idata_section_header->SizeOfRawData, FileAlignment));
     
     return VirtualAddressBase + round_up_to(idata_section_header->Misc.VirtualSize, SectionAlignment);
 }
 
 void write_headers(dyn_buffer* outbuf, char* dos_stub, size_t dos_stub_size, size_t* dos_header_ptr, size_t* nt_headers_ptr){
-    *dos_header_ptr = dyn_alloc_space(&outbuf, sizeof(IMAGE_DOS_HEADER));
-    dyn_write(&outbuf,&dos_stub, dos_stub_size);
-    *nt_headers_ptr = dyn_alloc_space(&outbuf, sizeof(IMAGE_NT_HEADERS64));
+    *dos_header_ptr = dyn_alloc_space(outbuf, sizeof(IMAGE_DOS_HEADER));
+    dyn_write(outbuf,dos_stub, dos_stub_size);
+    *nt_headers_ptr = dyn_alloc_space(outbuf, sizeof(IMAGE_NT_HEADERS64));
 
     
-    IMAGE_DOS_HEADER* dos_header = dyn_get(&outbuf, dos_header_ptr);
+    IMAGE_DOS_HEADER* dos_header = dyn_get(outbuf, *dos_header_ptr);
     dos_header->e_magic = IMAGE_DOS_SIGNATURE;
-    dos_header->e_lfanew = sizeof(IMAGE_DOS_HEADER) + sizeof(dos_stub);
+    dos_header->e_lfanew = sizeof(IMAGE_DOS_HEADER) + dos_stub_size;
 
-    IMAGE_NT_HEADERS64* nt_headers  = dyn_get(&outbuf, nt_headers_ptr);
+    IMAGE_NT_HEADERS64* nt_headers = dyn_get(outbuf, *nt_headers_ptr);
     nt_headers->Signature = IMAGE_NT_SIGNATURE;
 
     nt_headers->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
-    nt_headers->FileHeader.NumberOfSections = 3; //TODOTODO
+    nt_headers->FileHeader.NumberOfSections = 0; //TODOTODO
     nt_headers->FileHeader.SizeOfOptionalHeader = sizeof(nt_headers->OptionalHeader);
     nt_headers->FileHeader.PointerToSymbolTable = 0; //TODOTODO
     nt_headers->FileHeader.NumberOfSymbols = 0; //TODOTODO
@@ -311,7 +489,7 @@ void write_headers(dyn_buffer* outbuf, char* dos_stub, size_t dos_stub_size, siz
     nt_headers->OptionalHeader.SizeOfInitializedData = 0; //TODOTODO  //.data section
     nt_headers->OptionalHeader.SizeOfUninitializedData = 0; //.bss section
     nt_headers->OptionalHeader.BaseOfCode = 0;
-    nt_headers->OptionalHeader.AddressOfEntryPoint = nt_headers->OptionalHeader.BaseOfCode;//sizeof(IMAGE_DOS_HEADER) + sizeof(dos_stub) + sizeof(IMAGE_NT_HEADERS64); //TODOTODO
+    nt_headers->OptionalHeader.AddressOfEntryPoint = 0;//sizeof(IMAGE_DOS_HEADER) + sizeof(dos_stub) + sizeof(IMAGE_NT_HEADERS64); //TODOTODO
 
 
     nt_headers->OptionalHeader.ImageBase = 0x140000000;
@@ -341,13 +519,85 @@ void write_headers(dyn_buffer* outbuf, char* dos_stub, size_t dos_stub_size, siz
     //nt_headers->OptionalHeader.DataDirectory; //TODOTODO
 }
 
+
+HMODULE load_lib_raw(char* dll){
+    HMODULE lib = LoadLibraryEx(dll, NULL, DONT_RESOLVE_DLL_REFERENCES);
+    return lib;
+}
+
+void unload_lib(HMODULE lib){
+    
+    FreeLibrary(lib);
+}
+
+int get_lib_func_name(HMODULE lib, char* name, WORD* hint){
+    
+    assert(((PIMAGE_DOS_HEADER)lib)->e_magic == IMAGE_DOS_SIGNATURE);
+    PIMAGE_NT_HEADERS header = (PIMAGE_NT_HEADERS)((BYTE *)lib + ((PIMAGE_DOS_HEADER)lib)->e_lfanew);
+    assert(header->Signature == IMAGE_NT_SIGNATURE);
+    assert(header->OptionalHeader.NumberOfRvaAndSizes > 0);
+    PIMAGE_EXPORT_DIRECTORY exports = (PIMAGE_EXPORT_DIRECTORY)((BYTE *)lib + header->
+        OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress);
+    assert(exports->AddressOfNames != 0);
+    int* names = (int*)((char*)lib + exports->AddressOfNames);
+
+    //printf("Exported %d names:\n", exports->NumberOfNames);
+    for (int i = 0; i < exports->NumberOfNames; i++){
+        if(strcmp((BYTE *)lib + names[i], name) == 0){
+            *hint = i + 1; // 1 based index
+            return 1;
+        }
+        //printf("Export: (%X) %s\n", i, (BYTE *)lib + names[i]);
+    }
+    return 0;
+}   
+
+
+size_t make_thunk(char* funcname){
+    size_t offset = dyn_size(SEC_CODE);
+    dyn_write_byte(SEC_CODE, 0xFF); //JMP
+    dyn_write_byte(SEC_CODE, 0x25); //disp32
+    add_import_table_entry(funcname,dyn_size(SEC_CODE), 4);
+    dyn_write_amount(SEC_CODE, 0xFF, 4);
+    return offset;
+    
+    //int32_t code_rva = (int32_t)make_rva(outbuf, code_section_ptr, dyn_size(SEC_CODE) + sizeof(int32_t));
+    //int32_t idata_rva = (int32_t)iat_rva;
+    //int32_t reldisp = idata_rva - code_rva;
+    //dyn_write(SEC_CODE,&reldisp, sizeof(reldisp)); //disp address
+}
+
 void write_all(const char* filename){
 
-    dyn_write(SEC_CODE, "HELLO", sizeof("HELLO"));
+
+    char arr0[] = { 
+        0x55, 
+        0x48, 0x89, 0xE5,
+        0x48, 0x83, 0xEC, 0x30,
+        0xB9, 0x68, 0x00, 0x00, 0x00};
+
+    dyn_write(SEC_CODE, arr0, sizeof(arr0));
+
+    dyn_write_byte(SEC_CODE, 0xE8);
+    //add_import_table_entry("putchar",dyn_size(SEC_CODE));
+    dyn_write_byte(SEC_CODE, 6);
+    dyn_write_byte(SEC_CODE, 0);
+    dyn_write_byte(SEC_CODE, 0);
+    dyn_write_byte(SEC_CODE, 0);
+    char arr1[] = { 
+        0x48, 0x83, 0xc4, 0x30,
+        0x5D,
+        0xC3};
+    dyn_write(SEC_CODE, arr1, sizeof(arr1));
+    size_t putcharthunk = make_thunk("putchar");
+
+
+
+    //dyn_write(SEC_CODE, "HELLO", sizeof("HELLO"));
 
     dyn_buffer outbuf = NEW_DYN;
 
-    size_t BSS_size = 30000;
+
 
     char dos_stub[] = {
     0x0E, 0x1F, 0xBA, 0x0E, 0x00, 0xB4, 0x09, 0xCD, 0x21, 0xB8, 0x01, 0x4C, 0xCD, 0x21, 0x54, 0x68,
@@ -357,158 +607,53 @@ void write_all(const char* filename){
     };
 
     //pre-allocate headers in image
-    size_t dos_header_ptr = dyn_alloc_space(&outbuf, sizeof(IMAGE_DOS_HEADER));
-    dyn_write(&outbuf,&dos_stub, sizeof(dos_stub));
-    size_t nt_headers_ptr = dyn_alloc_space(&outbuf, sizeof(IMAGE_NT_HEADERS64));
+    size_t dos_header_ptr;
+    size_t nt_headers_ptr;
+
+    write_headers(&outbuf,dos_stub, sizeof(dos_stub), &dos_header_ptr, &nt_headers_ptr);
+
     size_t code_section_header_ptr = dyn_alloc_space(&outbuf, sizeof(IMAGE_SECTION_HEADER));
     size_t idata_section_header_ptr = dyn_alloc_space(&outbuf, sizeof(IMAGE_SECTION_HEADER));
     size_t bss_section_header_ptr = dyn_alloc_space(&outbuf, sizeof(IMAGE_SECTION_HEADER));
 
-
-   
     DWORD VirtualAddressBase = 0x1000;
 
-    IMAGE_DOS_HEADER* dos_header = dyn_get(&outbuf, dos_header_ptr);
-    dos_header->e_magic = IMAGE_DOS_SIGNATURE;
-    dos_header->e_lfanew = sizeof(IMAGE_DOS_HEADER) + sizeof(dos_stub);
-
-    IMAGE_NT_HEADERS64* nt_headers  = dyn_get(&outbuf, nt_headers_ptr);
-    nt_headers->Signature = IMAGE_NT_SIGNATURE;
-
-    nt_headers->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
-    nt_headers->FileHeader.NumberOfSections = 3; //TODOTODO
-    nt_headers->FileHeader.SizeOfOptionalHeader = sizeof(nt_headers->OptionalHeader);
-    nt_headers->FileHeader.PointerToSymbolTable = 0; //TODOTODO
-    nt_headers->FileHeader.NumberOfSymbols = 0; //TODOTODO
-    nt_headers->FileHeader.Characteristics = IMAGE_FILE_EXECUTABLE_IMAGE | IMAGE_FILE_LARGE_ADDRESS_AWARE;
-    nt_headers->FileHeader.TimeDateStamp = (DWORD)time(NULL);
-
-    nt_headers->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
-    nt_headers->OptionalHeader.MajorLinkerVersion = 1;
-    nt_headers->OptionalHeader.MinorLinkerVersion = 0;
-    nt_headers->OptionalHeader.SizeOfCode = dyn_size(SEC_CODE); //.text section
-    nt_headers->OptionalHeader.SizeOfInitializedData = 0; //TODOTODO  //.data section
-    nt_headers->OptionalHeader.SizeOfUninitializedData = BSS_size; //TODOTODO //.bss section
-    nt_headers->OptionalHeader.BaseOfCode = 0; //TODOTODO
-    nt_headers->OptionalHeader.AddressOfEntryPoint = nt_headers->OptionalHeader.BaseOfCode;//sizeof(IMAGE_DOS_HEADER) + sizeof(dos_stub) + sizeof(IMAGE_NT_HEADERS64); //TODOTODO
-
-
-    nt_headers->OptionalHeader.ImageBase = 0x140000000;
-    nt_headers->OptionalHeader.SectionAlignment = SectionAlignment;
-    nt_headers->OptionalHeader.FileAlignment = FileAlignment;
-    nt_headers->OptionalHeader.MajorOperatingSystemVersion = 6;
-    nt_headers->OptionalHeader.MinorOperatingSystemVersion = 0;
-    nt_headers->OptionalHeader.MajorImageVersion = 0;
-    nt_headers->OptionalHeader.MinorImageVersion = 0;
-    nt_headers->OptionalHeader.MajorSubsystemVersion = 6;
-    nt_headers->OptionalHeader.MinorSubsystemVersion = 0;
-    nt_headers->OptionalHeader.Win32VersionValue = 0;
-    nt_headers->OptionalHeader.SizeOfImage = 0; // set later
-
-
-    nt_headers->OptionalHeader.SizeOfHeaders = round_up_to(sizeof(IMAGE_DOS_HEADER) + sizeof(dos_stub) + sizeof(IMAGE_NT_HEADERS64) + (sizeof(IMAGE_SECTION_HEADER) * nt_headers->FileHeader.NumberOfSections), nt_headers->OptionalHeader.FileAlignment);
-    nt_headers->OptionalHeader.CheckSum = 0; //TODOTODO
-    nt_headers->OptionalHeader.Subsystem = IMAGE_SUBSYSTEM_WINDOWS_CUI;
-    nt_headers->OptionalHeader.DllCharacteristics = IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE | IMAGE_DLLCHARACTERISTICS_NX_COMPAT | IMAGE_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE;
-    nt_headers->OptionalHeader.SizeOfStackReserve = 0x100000;
-    nt_headers->OptionalHeader.SizeOfStackCommit = 0x1000;
-    nt_headers->OptionalHeader.SizeOfHeapReserve = 0x100000;
-    nt_headers->OptionalHeader.SizeOfHeapCommit = 0x1000;
-    nt_headers->OptionalHeader.LoaderFlags = 0;
-    nt_headers->OptionalHeader.NumberOfRvaAndSizes = 10; //TODOTODO
-
-    nt_headers->OptionalHeader.DataDirectory; //TODOTODO
-
-
     //CODE section
-    size_t code_ptr = round_up_to(dyn_size(&outbuf), nt_headers->OptionalHeader.FileAlignment);
-    size_t aligned_code_size =  round_up_to(dyn_size(SEC_CODE), FileAlignment);
-
-    dyn_fill_to_location(&outbuf, 0, code_ptr);
-
-    dyn_write(&outbuf,code_section.data, code_section.size);
-    dyn_write_amount(&outbuf, 0, aligned_code_size - dyn_size(SEC_CODE)); //pad to alignment
-
-    IMAGE_SECTION_HEADER* code_section_header = dyn_get(&outbuf, code_section_header_ptr);
-    code_section_header->Name[0] = '.';
-    code_section_header->Name[1] = 't';
-    code_section_header->Name[2] = 'e';
-    code_section_header->Name[3] = 'x';
-    code_section_header->Name[4] = 't';
-
-    code_section_header->Misc.VirtualSize = dyn_size(SEC_CODE);
-    code_section_header->VirtualAddress = VirtualAddressBase;
-    code_section_header->SizeOfRawData = aligned_code_size;
-    code_section_header->PointerToRawData = code_ptr;
-    
-    code_section_header->Characteristics = IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE;
-
-    VirtualAddressBase += round_up_to(code_section_header->Misc.VirtualSize, SectionAlignment);
+    VirtualAddressBase = write_code_section(&outbuf, code_section_header_ptr, nt_headers_ptr, VirtualAddressBase);
 
     //IDATA section
-
-        
-    //align file
-    dyn_fill_to_location(&outbuf, 0, round_up_to(dyn_size(&outbuf), FileAlignment));
-
-    //manually import putchar
-
-
-
-    dll_import_table_entry dll_entries[1] = {0};
-    dll_func_name dll_funcnames[1] = {0};
     dll_import_table dll_table = {0};
-    dll_table.entries_size = 1;
-    dll_table.entries = dll_entries;
-    dll_table.entries[0].functions_size = 1;
-    dll_table.entries[0].functions = dll_funcnames;
+    dll_import_table_init(&dll_table);
 
-    dll_table.entries[0].name = "api-ms-win-crt-stdio-l1-1-0.dll";
-    dll_table.entries[0].functions[0].name = "putchar";
-    dll_table.entries[0].functions[0].hint = 0xB1;
+    HMODULE stdio_lib = load_lib_raw("api-ms-win-crt-stdio-l1-1-0.dll");
+    WORD putchar_hint = 0;
+    if(!get_lib_func_name(stdio_lib, "putchar", &putchar_hint)){
+        printf("Error: putchar not found\n");
+        return;
+    }
+    unload_lib(stdio_lib);
 
-    size_t idata_ptr = write_dll_import_table(&outbuf,&dll_table, VirtualAddressBase);
+    dll_import_table_add(&dll_table,"api-ms-win-crt-stdio-l1-1-0.dll", "putchar", putchar_hint);
+    dll_import_table_add(&dll_table,"api-ms-win-crt-stdio-l1-1-0.dll", "getchar", 0);
 
-    IMAGE_SECTION_HEADER* idata_section_header = dyn_get(&outbuf, idata_section_header_ptr);
-    idata_section_header->Name[0] = '.';
-    idata_section_header->Name[1] = 'i';
-    idata_section_header->Name[2] = 'd';
-    idata_section_header->Name[3] = 'a';
-    idata_section_header->Name[4] = 't';
-    idata_section_header->Name[5] = 'a';
 
-    idata_section_header->Misc.VirtualSize = dyn_size(&outbuf) - idata_ptr; //TODOTODO
-    idata_section_header->VirtualAddress = VirtualAddressBase; //TODOTODO
+    VirtualAddressBase = write_idata_section(&outbuf, idata_section_header_ptr, nt_headers_ptr, VirtualAddressBase, &dll_table);
 
-    nt_headers  = dyn_get(&outbuf, nt_headers_ptr); //re-get incase of realloc
-    nt_headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress = idata_section_header->VirtualAddress; //TODOTODO
-    nt_headers->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size = idata_section_header->Misc.VirtualSize;
-    
-    idata_section_header->SizeOfRawData = round_up_to(idata_section_header->Misc.VirtualSize, FileAlignment);
-    idata_section_header->PointerToRawData = idata_ptr;
-    
-    idata_section_header->Characteristics = IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_INITIALIZED_DATA;
-
-    VirtualAddressBase += round_up_to(idata_section_header->Misc.VirtualSize, SectionAlignment);
-
-    dyn_fill_to_location(&outbuf, 0, round_up_to(idata_section_header->PointerToRawData + idata_section_header->SizeOfRawData, FileAlignment));
-    
+    dll_import_table_delete(&dll_table);
 
     //BSS section
+    size_t BSS_size = 30000;
+    VirtualAddressBase = write_bss_section(&outbuf, bss_section_header_ptr, nt_headers_ptr, VirtualAddressBase, BSS_size);
 
 
-    
-    //write content
 
-
-    //todo: pad to alignment boundary
-
-    nt_headers  = dyn_get(&outbuf, nt_headers_ptr); //re-get incase of realloc
+    IMAGE_NT_HEADERS64* nt_headers  = dyn_get(&outbuf, nt_headers_ptr); //re-get incase of realloc
     nt_headers->OptionalHeader.SizeOfImage = VirtualAddressBase;
     round_up_to(
         dyn_size(&outbuf), nt_headers->OptionalHeader.SectionAlignment
     ); //TODOTODO
 
+    resolve_imports(&outbuf, code_section_header_ptr, idata_section_header_ptr);
 
     HANDLE file = CreateFileA(filename, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 
@@ -527,6 +672,9 @@ void write_all(const char* filename){
 
 int main(){
 
+    char str[] = "wabbajack";
+    puts(str);
+    putchar(str[0]);
     write_all("test.exe");
     return 0;
 }

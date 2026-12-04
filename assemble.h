@@ -1,6 +1,17 @@
 #pragma once
 #include <stdint.h>
 
+
+typedef struct{
+    char* name;
+    size_t loc;
+    int offset;
+} import_table;
+
+extern import_table* gimport_table;
+
+void add_import_table_entry(char* name, size_t loc, int offset);
+
 typedef struct _dyn_buffer dyn_buffer;
 
 extern struct _dyn_buffer* code_section_ptr;
