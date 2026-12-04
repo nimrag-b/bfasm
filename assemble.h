@@ -23,3 +23,5 @@ size_t dyn_size(dyn_buffer* buf);
 int dyn_fill_to_location(dyn_buffer* buf, int ch, size_t location);
 void dyn_write_byte(dyn_buffer* buf, char byte);
 void dyn_write(dyn_buffer* buf, void* array, size_t sizeInBytes);
+
+void call_dll_func(char* funcname);

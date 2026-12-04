@@ -552,20 +552,92 @@ int get_lib_func_name(HMODULE lib, char* name, WORD* hint){
     return 0;
 }   
 
+import_table* thunks = NULL;
+size_t thunks_size = 0;
+size_t thunks_cap = 0;
+
+void call_dll_func(char* funcname){
+    dyn_write_byte(SEC_CODE, 0xE8);
+    //add_import_table_entry("putchar",dyn_size(SEC_CODE));
+    if(thunks == NULL){
+        thunks_cap = 8;
+        thunks_size = 0;
+        thunks = malloc(sizeof(import_table) * thunks_cap);
+    }
+
+    if(thunks_size >= thunks_cap){
+        thunks_cap *= 2;
+        thunks = realloc(thunks, sizeof(import_table) * thunks_cap);
+    }
+
+    import_table* table = &thunks[thunks_size++];
+    table->name = strdup(funcname);
+    table->loc = dyn_size(SEC_CODE);
+    table->offset = -4;
+
+    dyn_write_amount(SEC_CODE, 0xFF,4);
+}
+
+
+
 
 size_t make_thunk(char* funcname){
-    size_t offset = dyn_size(SEC_CODE);
+
+    size_t callsite = dyn_size(SEC_CODE);
+
     dyn_write_byte(SEC_CODE, 0xFF); //JMP
     dyn_write_byte(SEC_CODE, 0x25); //disp32
     add_import_table_entry(funcname,dyn_size(SEC_CODE), 4);
     dyn_write_amount(SEC_CODE, 0xFF, 4);
-    return offset;
+
+    for (size_t i = 0; i < thunks_size; i++)
+    {
+        if(strcmp(thunks[i].name, funcname) == 0){
+            int32_t reldisp =  callsite - thunks[i].loc + thunks[i].offset;
+            int32_t* a = dyn_get(SEC_CODE, thunks[i].loc);
+            a[0] = reldisp;
+            //int32_t code_rva = (int32_t)make_rva(outbuf, code_section_ptr, dyn_size(SEC_CODE) + sizeof(int32_t));
+            //int32_t idata_rva = (int32_t)iat_rva;
+            //int32_t reldisp = idata_rva - code_rva;
+        }
+    }
+    
+
+
+
+    return callsite;
     
     //int32_t code_rva = (int32_t)make_rva(outbuf, code_section_ptr, dyn_size(SEC_CODE) + sizeof(int32_t));
     //int32_t idata_rva = (int32_t)iat_rva;
     //int32_t reldisp = idata_rva - code_rva;
     //dyn_write(SEC_CODE,&reldisp, sizeof(reldisp)); //disp address
 }
+
+void make_all_thunks(){
+
+    import_table* thunk_tmp = malloc(sizeof(import_table) * thunks_size);
+    memcpy(thunk_tmp, thunks, sizeof(import_table) * thunks_size);
+
+    for (size_t i = 0; i < thunks_size; i++)
+    {
+        if(thunk_tmp[i].name == NULL) continue;
+
+        make_thunk(thunk_tmp[i].name);
+        for (size_t j = i + 1; j < thunks_size; j++)
+        {
+            if(thunk_tmp[j].name == NULL) continue;
+            if(strcmp(thunk_tmp[i].name, thunk_tmp[j].name) == 0){
+                thunk_tmp[j].name = NULL;
+            }
+        }
+        thunk_tmp[i].name = NULL;
+        
+    }
+    
+    free(thunk_tmp);
+}
+
+
 
 void write_all(const char* filename){
 
@@ -578,19 +650,27 @@ void write_all(const char* filename){
 
     dyn_write(SEC_CODE, arr0, sizeof(arr0));
 
-    dyn_write_byte(SEC_CODE, 0xE8);
-    //add_import_table_entry("putchar",dyn_size(SEC_CODE));
-    dyn_write_byte(SEC_CODE, 6);
-    dyn_write_byte(SEC_CODE, 0);
-    dyn_write_byte(SEC_CODE, 0);
-    dyn_write_byte(SEC_CODE, 0);
-    char arr1[] = { 
-        0x48, 0x83, 0xc4, 0x30,
-        0x5D,
-        0xC3};
-    dyn_write(SEC_CODE, arr1, sizeof(arr1));
-    size_t putcharthunk = make_thunk("putchar");
+    call_dll_func("putchar");
 
+    //dyn_write_byte(SEC_CODE, 0xE8);
+    //add_import_table_entry("putchar",dyn_size(SEC_CODE));
+    //dyn_write_byte(SEC_CODE, 11);
+    //dyn_write_byte(SEC_CODE, 0);
+    //dyn_write_byte(SEC_CODE, 0);
+    //dyn_write_byte(SEC_CODE, 0);
+    char arr1[] = { 
+        0xB8, 0x00, 0x00, 0x00, 0x00,
+        0x48, 0x89, 0xC1,
+        0x48, 0x83, 0xc4, 0x30,
+        0x5D
+        };
+    
+    dyn_write(SEC_CODE, arr1, sizeof(arr1));
+    //call_dll_func("exit");
+    dyn_write_byte(SEC_CODE,0xC3);
+
+    make_all_thunks();
+    //make_thunk("putchar");
 
 
     //dyn_write(SEC_CODE, "HELLO", sizeof("HELLO"));
@@ -633,8 +713,9 @@ void write_all(const char* filename){
     }
     unload_lib(stdio_lib);
 
-    dll_import_table_add(&dll_table,"api-ms-win-crt-stdio-l1-1-0.dll", "putchar", putchar_hint);
-    dll_import_table_add(&dll_table,"api-ms-win-crt-stdio-l1-1-0.dll", "getchar", 0);
+    dll_import_table_add(&dll_table, "api-ms-win-crt-stdio-l1-1-0.dll", "putchar", putchar_hint);
+    dll_import_table_add(&dll_table, "api-ms-win-crt-stdio-l1-1-0.dll", "getchar", 0);
+    //dll_import_table_add(&dll_table, "api-ms-win-crt-runtime-l1-1-0.dll", "exit",0);
 
 
     VirtualAddressBase = write_idata_section(&outbuf, idata_section_header_ptr, nt_headers_ptr, VirtualAddressBase, &dll_table);

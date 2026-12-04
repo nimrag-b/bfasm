@@ -3,6 +3,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "assemble.h"
+
 #define MEM_CELLS 30000
 
 #define BRACKET_STACK_SIZE 256
