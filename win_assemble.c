@@ -118,7 +118,6 @@ size_t dyn_fill_to_location(dyn_buffer* buf, int ch, size_t location){
 
     if(location <= buf->size){
         err_exit(ERR_MODULE_LINKER, "Cannot fill to %zu - %zu bytes over.\n", location, location - buf->size);
-        return 0;
     }
     while(buf->cap < location){
         buf->cap *= 2;
@@ -800,7 +799,6 @@ void write_all(const char* filename){
 
 int main(){
 
-    err_exit(ERR_MODULE_LINKER, "hello %d penis\n", 51);
     write_all("test.exe");
     return 0;
 }
