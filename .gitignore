@@ -4,3 +4,4 @@ fasm/
 *.b
 *.bf
 *.obj
+build/
