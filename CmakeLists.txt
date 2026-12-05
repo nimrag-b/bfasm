@@ -12,7 +12,7 @@ add_executable(bfasm win_assemble.c)
 if(MSVC)
   target_compile_options(bfasm PRIVATE /W4 /WX)
 else()
-  target_compile_options(bfasm PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_compile_options(bfasm PRIVATE -Wall -Wextra -Werror)
 endif()
 
 

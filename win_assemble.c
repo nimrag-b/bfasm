@@ -47,7 +47,7 @@ void err_exit(enum ERR_MODULE module, char* error_fmt, ...) {
     GetConsoleScreenBufferInfo(hConsole, &consoleBuffer);
 
     SetConsoleTextAttribute(hConsole,
-                            FOREGROUND_RED | consoleBuffer.wAttributes & 0xFF00);
+                            FOREGROUND_RED | (consoleBuffer.wAttributes & 0xFF00));
 
     char* modulestr = NULL;
 
@@ -155,7 +155,7 @@ size_t dyn_alloc_space(dyn_buffer* buf, size_t size) {
     return ptr;
 }
 
-void dyn_write_byte(dyn_buffer* buf, char byte) {
+void dyn_write_byte(dyn_buffer* buf, int byte) {
     DYN_MALLOC_IF_EMPTY(buf)
 
     if (buf->size >= buf->cap) {
@@ -308,7 +308,7 @@ size_t write_dll_import_table(dyn_buffer* outbuf, dll_import_table* table,
             write_import_name(outbuf, name->name, name->hint);
 
             uint64_t* ilt = dyn_get(outbuf, ilt_ptr);
-            ilt[j] = VirtualAddressBase + (import_table - idata_ptr) & 0x7FFFFFFF;
+            ilt[j] = (VirtualAddressBase + (import_table - idata_ptr)) & 0x7FFFFFFF;
         }
 
         // copy ilt to iat
