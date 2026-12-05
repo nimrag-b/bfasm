@@ -1,8 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-
-typedef struct{
+typedef struct {
     char* name;
     size_t loc;
     int offset;
